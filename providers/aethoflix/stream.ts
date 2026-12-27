@@ -1,180 +1,342 @@
-import { ProviderContext, Stream } from "../types";
+import { ProviderContext, Stream, TextTracks } from "../types";
+import { throwProviderError } from "../providerErrors";
+import {
+  buildQuery,
+  DEFAULT_DOWNLOAD_URL,
+  DEFAULT_SITE_URL,
+  DOWNLOAD_TIMEOUT_MS,
+  getEmbedBaseUrl,
+  getSetting,
+  getUserAgent,
+  isLikelyHtmlUrl,
+  LANG_LABELS,
+  normalizeQuality,
+  parseMediaRef,
+  PLAYBACK_TIMEOUT_MS,
+  qualityScore,
+  redactError,
+  resolveAbsoluteUrl,
+} from "./config";
 
-// AethoFlix stream flow (from the site's own code):
-// The main site iframes its own player host, embed.aethoflix.live
-// ("Server 1 - Aetho Embed": /embed/movie/<tmdbId>,
-// /embed/tv/<tmdbId>/<season>/<episode>). That player's documented
-// mesh API resolves a title to its playable sources in one call:
-//   GET https://embed.aethoflix.live/api/v2/aetho-mesh/resolve
-//     ?apiId=aetho-prime-hi-master-1&server=aetho-prime&tier=hindi-master
-//     &tmdbId=<id>&type=movie|tv[&season=<s>&episode=<e>]
-//   -> { ok, sources: [{ type, url, resolution, label, language,
-//        audioLanguages, originServer }], dubs: [...] }
-// (server/tier select the mesh lane; the returned source set is the
-// title's full aggregated set either way - verified against the live API.)
-//
-// Source URLs are the player's own proxy wrappers:
-//   /api/proxy-m3u8?url=<direct m3u8>&ref=<referer>&lang=...
-//   /api/proxy-mkv?url=<direct file>
-//   /api/torrent-stream/<hash>?...   (served by the embed host itself)
-// For HLS the wrapper is unwrapped here: the direct CDN playlists serve
-// fine with the bundled `ref` as Referer (verified live, playlist +
-// segment chain), which is also what a player needs - the site's proxy
-// itself 404s/times out on some upstreams. File sources keep the proxy
-// URL: the player plays them exactly like that (the proxy serves them
-// as playable MP4), while the raw files are often MKV containers.
-const EMBED_ORIGIN = "https://embed.aethoflix.live";
-const SITE_ORIGIN = "https://aethoflix.live";
-const RESOLVE_URL = `${EMBED_ORIGIN}/api/v2/aetho-mesh/resolve`;
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+interface EmbedSubtitle {
+  url?: string;
+  lang?: string;
+  label?: string;
+  format?: string;
+}
 
-function embedHeaders(providerContext: ProviderContext) {
-  // commonHeaders go FIRST: the app-supplied defaults must never override
-  // the User-Agent/Referer these hosts expect.
-  return {
-    ...(providerContext.commonHeaders || {}),
-    "User-Agent": UA,
-    Referer: `${SITE_ORIGIN}/`,
+interface EmbedSource {
+  id?: string;
+  label?: string;
+  provider?: string;
+  type?: string;
+  url?: string;
+  quality?: string;
+  height?: number;
+  availableAudioLangs?: string[];
+  subtitles?: EmbedSubtitle[];
+}
+
+interface EmbedPlaybackResponse {
+  ok?: boolean;
+  primary?: EmbedSource;
+  sources?: EmbedSource[];
+}
+
+interface VidsrcDownloadItem {
+  quality?: string;
+  sizeLabel?: string;
+  mp4?: string;
+}
+
+interface VidsrcSubtitleItem {
+  label?: string;
+  lang?: string;
+  vtt?: string;
+  srt?: string;
+}
+
+interface VidsrcDownloadResponse {
+  media?: { tmdbId?: number };
+  downloads?: VidsrcDownloadItem[];
+  subtitles?: VidsrcSubtitleItem[];
+}
+
+function mapEmbedSubtitles(
+  subs: EmbedSubtitle[] | undefined,
+  embedBase: string
+): TextTracks {
+  if (!Array.isArray(subs)) {
+    return [];
+  }
+  const seen: Record<string, boolean> = {};
+  const result: TextTracks = [];
+  for (const sub of subs) {
+    if (!sub || !sub.url) continue;
+    const uri = resolveAbsoluteUrl(sub.url, embedBase);
+    if (!uri || seen[uri]) continue;
+    seen[uri] = true;
+    const fmt = (sub.format || "").toLowerCase();
+    const trackType: TextTracks[number]["type"] =
+      fmt === "srt" ? "application/x-subrip" : "text/vtt";
+    result.push({
+      title:
+        sub.label ||
+        (sub.lang ? LANG_LABELS[sub.lang] || sub.lang.toUpperCase() : "Subtitle"),
+      language: sub.lang || "und",
+      type: trackType,
+      uri,
+    });
+  }
+  return result;
+}
+
+function mapDownloadSubtitles(
+  subs: VidsrcSubtitleItem[] | undefined
+): TextTracks {
+  if (!Array.isArray(subs)) {
+    return [];
+  }
+  const seen: Record<string, boolean> = {};
+  const result: TextTracks = [];
+  for (const sub of subs) {
+    if (!sub) continue;
+    const rawUrl = sub.vtt || sub.srt || "";
+    if (!rawUrl || seen[rawUrl]) continue;
+    seen[rawUrl] = true;
+    result.push({
+      title:
+        sub.label ||
+        (sub.lang ? LANG_LABELS[sub.lang] || sub.lang.toUpperCase() : "Subtitle"),
+      language: sub.lang || "und",
+      type: sub.vtt ? "text/vtt" : "application/x-subrip",
+      uri: rawUrl,
+    });
+  }
+  return result;
+}
+
+function buildServerName(source: EmbedSource, quality: string): string {
+  const baseLabel = source.label
+    ? source.label.replace(/\s*·\s*\d+p/i, "").trim()
+    : source.provider || "AethoFlix";
+  const langs = Array.isArray(source.availableAudioLangs)
+    ? source.availableAudioLangs
+        .map((code) => LANG_LABELS[code.toLowerCase()] || code.toUpperCase())
+        .filter(Boolean)
+    : [];
+  const parts = [baseLabel];
+  if (langs.length > 0) {
+    parts.push(langs.slice(0, 2).join("/"));
+  }
+  if (quality && quality !== "auto") {
+    parts.push(`${quality}p`);
+  }
+  return parts.join(" · ");
+}
+
+async function fetchEmbedStreams(
+  providerContext: ProviderContext,
+  embedBase: string,
+  ref: {
+    mediaType: "movie" | "tv";
+    tmdbId: string;
+    season?: number;
+    episode?: number;
+  },
+  preferredLanguage: string,
+  scanAll: boolean,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const query = buildQuery({
+    type: ref.mediaType,
+    tmdb: ref.tmdbId,
+    s: ref.mediaType === "tv" ? ref.season : undefined,
+    e: ref.mediaType === "tv" ? ref.episode : undefined,
+    lang:
+      preferredLanguage && preferredLanguage !== "auto"
+        ? preferredLanguage
+        : undefined,
+    scan: scanAll ? "all" : undefined,
+  });
+
+  const url = `${embedBase}/api/v1/playback?${query}`;
+  const ua = getUserAgent(providerContext);
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Referer: `${embedBase}/`,
+    Origin: embedBase,
+    "User-Agent": ua,
   };
-}
 
-function parsePayload(link: string): {
-  tmdbId: number;
-  type: "movie" | "series";
-  season?: number;
-  episode?: number;
-} | null {
-  try {
-    const payload = JSON.parse(link);
-    const tmdbId = Number(payload.tmdbId || payload.id);
-    if (!tmdbId) return null;
-    return {
-      tmdbId,
-      type:
-        payload.type === "series" || payload.type === "tv"
-          ? "series"
-          : "movie",
-      season: payload.season != null ? Number(payload.season) : undefined,
-      episode: payload.episode != null ? Number(payload.episode) : undefined,
-    };
-  } catch {}
-  const match = link.match(/\/(?:watch\/|embed\/)?(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?/);
-  if (match) {
-    return {
-      tmdbId: Number(match[2]),
-      type: match[1] === "tv" ? "series" : "movie",
-      season: match[3] ? Number(match[3]) : undefined,
-      episode: match[4] ? Number(match[4]) : undefined,
-    };
+  const res = await providerContext.axios.get<EmbedPlaybackResponse>(url, {
+    headers,
+    signal,
+    timeout: PLAYBACK_TIMEOUT_MS,
+  });
+
+  const data = res?.data;
+  if (!data || !data.ok) {
+    return [];
   }
-  return null;
-}
 
-function queryParam(url: string, name: string): string {
-  const qIndex = url.indexOf("?");
-  if (qIndex < 0) return "";
-  try {
-    return new URLSearchParams(url.slice(qIndex + 1)).get(name) || "";
-  } catch {
-    return "";
+  const rawSources: EmbedSource[] = [];
+  if (data.primary && data.primary.url) {
+    rawSources.push(data.primary);
   }
+  if (Array.isArray(data.sources)) {
+    for (const s of data.sources) {
+      if (s && s.url) {
+        rawSources.push(s);
+      }
+    }
+  }
+
+  const mediaHeaders: Record<string, string> = {
+    Referer: `${embedBase}/`,
+    Origin: embedBase,
+    "User-Agent": ua,
+  };
+
+  const seenUrls: Record<string, boolean> = {};
+  const streams: Stream[] = [];
+
+  for (const src of rawSources) {
+    const absUrl = resolveAbsoluteUrl(src.url || "", embedBase);
+    if (!absUrl || seenUrls[absUrl] || isLikelyHtmlUrl(absUrl)) {
+      continue;
+    }
+    seenUrls[absUrl] = true;
+
+    const rawType = (src.type || "").toLowerCase();
+    const streamType =
+      rawType === "mp4" || /\.mp4(\?|$)/i.test(absUrl)
+        ? "mp4"
+        : rawType === "mkv" || /\.mkv(\?|$)/i.test(absUrl)
+          ? "mkv"
+          : "m3u8";
+
+    const quality = normalizeQuality(src.height || src.quality);
+    const subtitles = mapEmbedSubtitles(src.subtitles, embedBase);
+
+    streams.push({
+      server: buildServerName(src, quality),
+      link: absUrl,
+      type: streamType,
+      quality,
+      headers: mediaHeaders,
+      subtitles: subtitles.length > 0 ? subtitles : undefined,
+    });
+  }
+
+  return streams;
 }
 
-function absolutize(url: string): string {
-  if (!url) return url;
-  if (url.startsWith("//")) return `https:${url}`;
-  if (url.startsWith("/")) return `${EMBED_ORIGIN}${url}`;
-  return url;
-}
+async function fetchDownloadStreams(
+  providerContext: ProviderContext,
+  ref: {
+    mediaType: "movie" | "tv";
+    tmdbId: string;
+    season?: number;
+    episode?: number;
+  },
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  const path =
+    ref.mediaType === "tv"
+      ? `/api/download/tv/${ref.tmdbId}/${ref.season}/${ref.episode}?json=1`
+      : `/api/download/movie/${ref.tmdbId}?json=1`;
 
-// "1080p • Hindi (VidZee Hindi)" -> "Hindi (VidZee Hindi)"
-function cleanLabel(source: any): string {
-  const label = String(source?.label || "").trim();
-  const stripped = label.replace(/^\d{3,4}p\s*•\s*/, "").trim();
-  if (stripped) return stripped;
-  if (source?.originServer) return String(source.originServer);
-  if (source?.language) return String(source.language);
-  return "Server";
-}
-
-interface MappedSource {
-  stream: Stream;
-  kind: "hls" | "file" | "torrent";
-}
-
-function mapSource(source: any): MappedSource | null {
-  const rawUrl = String(source?.url || "");
-  if (!rawUrl) return null;
-  const quality = source?.resolution ? String(source.resolution) : undefined;
-  const server = `AethoFlix - ${cleanLabel(source)}`;
-  const tag = source?.language ? String(source.language) : undefined;
-
-  if (rawUrl.includes("/api/proxy-m3u8")) {
-    const direct = queryParam(rawUrl, "url");
-    if (!direct) return null;
-    const ref = queryParam(rawUrl, "ref");
-    return {
-      kind: "hls",
-      stream: {
-        server,
-        link: direct,
-        type: "m3u8",
-        quality,
-        tag,
-        headers: {
-          Referer: ref || `${EMBED_ORIGIN}/`,
-          "User-Agent": UA,
-        },
+  const res = await providerContext.axios.get<VidsrcDownloadResponse>(
+    `${DEFAULT_DOWNLOAD_URL}${path}`,
+    {
+      headers: {
+        Accept: "application/json",
+        Referer: `${DEFAULT_SITE_URL}/`,
+        "User-Agent": getUserAgent(providerContext),
       },
-    };
+      signal,
+      timeout: DOWNLOAD_TIMEOUT_MS,
+    }
+  );
+
+  const data = res?.data;
+  if (!data || !Array.isArray(data.downloads)) {
+    return [];
+  }
+  if (data.media?.tmdbId && String(data.media.tmdbId) !== ref.tmdbId) {
+    return [];
   }
 
-  if (rawUrl.includes("/api/proxy-mkv")) {
-    // Played through the site's own file proxy, like its player does.
-    return {
-      kind: "file",
-      stream: {
-        server,
-        link: absolutize(rawUrl),
-        type: "mp4",
-        quality,
-        tag,
-        headers: { Referer: `${EMBED_ORIGIN}/`, "User-Agent": UA },
+  const subtitles = mapDownloadSubtitles(data.subtitles);
+  const streams: Stream[] = [];
+  const seen: Record<string, boolean> = {};
+
+  for (const item of data.downloads) {
+    if (!item || typeof item.mp4 !== "string") continue;
+    const dlUrl = item.mp4.trim();
+    if (!/^https:\/\/dl\.(vidsrc\.party|braflix\.dev)\//i.test(dlUrl)) continue;
+    if (seen[dlUrl] || isLikelyHtmlUrl(dlUrl)) continue;
+    seen[dlUrl] = true;
+
+    const quality = normalizeQuality(item.quality);
+    const sizeText = item.sizeLabel ? ` · ${item.sizeLabel}` : "";
+    streams.push({
+      server: `Direct Download · ${quality === "auto" ? "MP4" : quality + "p"}${sizeText}`,
+      link: dlUrl,
+      type: "mp4",
+      quality,
+      headers: {
+        Referer: `${DEFAULT_SITE_URL}/`,
       },
-    };
+      subtitles: subtitles.length > 0 ? subtitles : undefined,
+    });
   }
 
-  if (rawUrl.includes("/api/torrent-stream/")) {
-    return {
-      kind: "torrent",
-      stream: {
-        server,
-        link: absolutize(rawUrl),
-        type: "mp4",
-        quality,
-        tag,
-        headers: { Referer: `${EMBED_ORIGIN}/`, "User-Agent": UA },
-      },
-    };
-  }
+  return streams;
+}
 
-  // Any other absolute URL the API returns: pass through as-is.
-  if (/^https?:\/\//i.test(rawUrl)) {
-    const isHls = source?.type === "hls" || /\.m3u8($|\?)/i.test(rawUrl);
-    return {
-      kind: isHls ? "hls" : "file",
-      stream: {
-        server,
-        link: rawUrl,
-        type: isHls ? "m3u8" : "mp4",
-        quality,
-        tag,
-        headers: { Referer: `${EMBED_ORIGIN}/`, "User-Agent": UA },
-      },
-    };
-  }
-  return null;
+function sortStreams(
+  streams: Stream[],
+  preferredLanguage: string,
+  preferredQuality: string,
+  isDownload: boolean
+): Stream[] {
+  const prefLangLabel =
+    preferredLanguage && preferredLanguage !== "auto"
+      ? (LANG_LABELS[preferredLanguage] || preferredLanguage).toLowerCase()
+      : "";
+  const prefQ =
+    preferredQuality && preferredQuality !== "auto"
+      ? parseInt(preferredQuality, 10)
+      : 0;
+
+  return streams.slice().sort((a, b) => {
+    if (isDownload) {
+      const aDirect = a.type === "mp4" || a.type === "mkv" ? 1 : 0;
+      const bDirect = b.type === "mp4" || b.type === "mkv" ? 1 : 0;
+      if (aDirect !== bDirect) return bDirect - aDirect;
+    } else {
+      const aHls = a.type === "m3u8" ? 1 : 0;
+      const bHls = b.type === "m3u8" ? 1 : 0;
+      if (aHls !== bHls) return bHls - aHls;
+    }
+
+    if (prefLangLabel) {
+      const aLang = a.server.toLowerCase().indexOf(prefLangLabel) >= 0 ? 1 : 0;
+      const bLang = b.server.toLowerCase().indexOf(prefLangLabel) >= 0 ? 1 : 0;
+      if (aLang !== bLang) return bLang - aLang;
+    }
+
+    const aQ = qualityScore(a.quality || "auto");
+    const bQ = qualityScore(b.quality || "auto");
+    if (prefQ > 0) {
+      const aExact = aQ === prefQ ? 1 : 0;
+      const bExact = bQ === prefQ ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+    }
+    return bQ - aQ;
+  });
 }
 
 export const getStream = async function ({
@@ -182,7 +344,7 @@ export const getStream = async function ({
   type,
   signal,
   providerContext,
-  isDownload,
+  isDownload = false,
 }: {
   link: string;
   type: string;
@@ -190,91 +352,103 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  try {
-    const payload = parsePayload(link);
-    if (!payload) return [];
-    const isSeries =
-      payload.type === "series" || type === "series" || type === "tv";
-
-    const params = new URLSearchParams({
-      apiId: "aetho-prime-hi-master-1",
-      server: "aetho-prime",
-      tier: "hindi-master",
-      tmdbId: String(payload.tmdbId),
-      type: isSeries ? "tv" : "movie",
-    });
-    if (isSeries) {
-      params.set("season", String(payload.season ?? 1));
-      params.set("episode", String(payload.episode ?? 1));
-    }
-
-    const res = await providerContext.axios.get(
-      `${RESOLVE_URL}?${params.toString()}`,
-      { headers: embedHeaders(providerContext), signal, timeout: 30000 }
-    );
-    const sources = Array.isArray(res.data?.sources) ? res.data.sources : [];
-    if (!sources.length) return [];
-
-    const mapped: MappedSource[] = [];
-    const seenLinks = new Set<string>();
-    for (const source of sources) {
-      const item = mapSource(source);
-      if (!item || seenLinks.has(item.stream.link)) continue;
-      seenLinks.add(item.stream.link);
-      mapped.push(item);
-    }
-
-    // Number duplicate server names so entries stay distinguishable in
-    // the app's server list.
-    const nameCounts = new Map<string, number>();
-    for (const item of mapped) {
-      nameCounts.set(item.stream.server, (nameCounts.get(item.stream.server) || 0) + 1);
-    }
-    const nameSeen = new Map<string, number>();
-    for (const item of mapped) {
-      if ((nameCounts.get(item.stream.server) || 0) > 1) {
-        const n = (nameSeen.get(item.stream.server) || 0) + 1;
-        nameSeen.set(item.stream.server, n);
-        item.stream.server = `${item.stream.server} ${n}`;
-      }
-    }
-
-    // Playlist check for HLS only, NON-destructive (same lesson as the
-    // DeadToons fix): these rotating CDNs can answer a bare check with
-    // an interstitial or a transient failure while the same link plays
-    // fine, so a stream is dropped ONLY on a definitive 404/410. File
-    // and torrent streams are not checked - their servers expect range
-    // requests, not full GETs.
-    const hlsItems = mapped.filter((item) => item.kind === "hls");
-    const deadLinks = new Set<string>();
-    await Promise.all(
-      hlsItems.map(async (item) => {
-        try {
-          await providerContext.axios.get(item.stream.link, {
-            headers: item.stream.headers,
-            timeout: 8000,
-            signal,
-          });
-        } catch (err: any) {
-          const status = err?.response?.status;
-          if (status === 404 || status === 410) {
-            deadLinks.add(item.stream.link);
-          }
-        }
-      })
-    );
-    const alive = mapped.filter((item) => !deadLinks.has(item.stream.link));
-
-    const rank = (item: MappedSource): number => {
-      if (isDownload) {
-        return item.kind === "file" ? 0 : item.kind === "torrent" ? 1 : 2;
-      }
-      return item.kind === "hls" ? 0 : item.kind === "file" ? 1 : 2;
-    };
-    alive.sort((a, b) => rank(a) - rank(b));
-    return alive.map((item) => item.stream);
-  } catch (err) {
-    console.error("AethoFlix getStream error:", err);
+  void type;
+  const ref = parseMediaRef(link);
+  if (!ref) {
     return [];
   }
+  if (
+    ref.mediaType === "tv" &&
+    (ref.season === undefined || ref.episode === undefined)
+  ) {
+    return [];
+  }
+
+  const [
+    embedBase,
+    preferredLanguage,
+    preferredQuality,
+    deepScan,
+    includeDownloads,
+    allowedResolutions,
+  ] = await Promise.all([
+    getEmbedBaseUrl(providerContext),
+    getSetting<string>(providerContext, "preferredLanguage", "auto"),
+    getSetting<string>(providerContext, "preferredQuality", "auto"),
+    getSetting<boolean>(providerContext, "deepScan", false),
+    getSetting<boolean>(providerContext, "includeDownloads", true),
+    getSetting<string[]>(providerContext, "allowedResolutions", [
+      "2160",
+      "1080",
+      "720",
+      "480",
+      "360",
+    ]),
+  ]);
+
+  const shouldFetchDownloads = includeDownloads || isDownload;
+
+  const [embedResult, downloadResult] = await Promise.allSettled([
+    fetchEmbedStreams(
+      providerContext,
+      embedBase,
+      ref,
+      preferredLanguage,
+      deepScan,
+      signal
+    ),
+    shouldFetchDownloads
+      ? fetchDownloadStreams(providerContext, ref, signal)
+      : Promise.resolve<Stream[]>([]),
+  ]);
+
+  let streams: Stream[] = [];
+  if (embedResult.status === "fulfilled") {
+    streams = streams.concat(embedResult.value);
+  }
+
+  if (streams.length === 0 && !deepScan && !(signal && signal.aborted)) {
+    try {
+      const scanned = await fetchEmbedStreams(
+        providerContext,
+        embedBase,
+        ref,
+        preferredLanguage,
+        true,
+        signal
+      );
+      streams = streams.concat(scanned);
+    } catch {
+      // Keep any download streams if available
+    }
+  }
+
+  if (downloadResult.status === "fulfilled") {
+    streams = streams.concat(downloadResult.value);
+  }
+
+  if (
+    streams.length === 0 &&
+    embedResult.status === "rejected" &&
+    !(signal && signal.aborted)
+  ) {
+    throwProviderError("aethoflix", "getStream", redactError(embedResult.reason));
+  }
+
+  if (Array.isArray(allowedResolutions) && allowedResolutions.length > 0) {
+    const filtered = streams.filter((s) => {
+      const q = s.quality || "auto";
+      return q === "auto" || allowedResolutions.indexOf(q) >= 0;
+    });
+    if (filtered.length > 0) {
+      streams = filtered;
+    }
+  }
+
+  return sortStreams(
+    streams,
+    preferredLanguage,
+    preferredQuality,
+    Boolean(isDownload)
+  );
 };

@@ -1,145 +1,196 @@
 import { Post, ProviderContext } from "../types";
+import { throwProviderError } from "../providerErrors";
+import { getImageUrl, redactError, tmdbGet } from "./config";
 
-// AethoFlix (aethoflix.live) is a React frontend over the TMDB API - the
-// same API its own bundle calls:
-//   base  https://api.themoviedb.org/3  (fallback https://api.tmdb.org/3)
-//   every request carries ?api_key=<the site's public frontend key>
-//   &language=en-US, exactly as the site's own URL builder does.
-// Catalog rows are TMDB paths ("/trending/all/week", "/movie/popular",
-// "/discover/movie?with_genres=28", ...); search is "/search/multi".
-// IDs are TMDB ids; the media type travels with each post link.
-const TMDB_BASES = ["https://api.themoviedb.org/3", "https://api.tmdb.org/3"];
-const TMDB_KEY = "fca1c3fa675f74cf4aa8d24b72dd4807";
-const IMG = "https://image.tmdb.org/t/p";
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-function siteHeaders(providerContext: ProviderContext) {
-  return {
-    ...(providerContext.commonHeaders || {}),
-    "User-Agent": UA,
-  };
+interface TmdbListResponse {
+  page?: number;
+  results?: TmdbItem[];
 }
 
-// One TMDB GET with the site's primary -> fallback host behaviour.
-export async function tmdbGet(
-  providerContext: ProviderContext,
-  path: string,
-  params: Record<string, string | number> = {},
-  signal?: AbortSignal
-): Promise<any> {
-  const query = new URLSearchParams({
-    api_key: TMDB_KEY,
-    language: "en-US",
-  });
-  for (const [key, value] of Object.entries(params)) {
-    query.set(key, String(value));
+interface TmdbItem {
+  id?: number;
+  media_type?: string;
+  title?: string;
+  name?: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  adult?: boolean;
+}
+
+function mapItems(
+  items: TmdbItem[] | undefined,
+  fallbackType: "movie" | "tv" | null,
+  providerValue: string
+): Post[] {
+  if (!Array.isArray(items)) {
+    return [];
   }
-  const glue = path.includes("?") ? "&" : "?";
-  let lastError: any = null;
-  for (const base of TMDB_BASES) {
-    try {
-      const res = await providerContext.axios.get(
-        `${base}${path}${glue}${query.toString()}`,
-        { headers: siteHeaders(providerContext), signal, timeout: 15000 }
-      );
-      return res.data;
-    } catch (err) {
-      lastError = err;
+  const posts: Post[] = [];
+  for (const item of items) {
+    if (!item || typeof item.id !== "number" || item.adult === true) {
+      continue;
     }
+    const rawType = item.media_type
+      ? item.media_type.toLowerCase()
+      : fallbackType;
+    if (rawType !== "movie" && rawType !== "tv") {
+      continue;
+    }
+    const title =
+      (rawType === "tv" ? item.name || item.title : item.title || item.name) ||
+      "";
+    const image = getImageUrl(item.poster_path || item.backdrop_path);
+    if (!title || !image) {
+      continue;
+    }
+    posts.push({
+      title: String(title),
+      link: `${rawType}:${item.id}`,
+      image,
+      provider: providerValue || "aethoflix",
+    });
   }
-  throw lastError;
+  return posts;
 }
 
-function inferType(filter: string, item: any): "movie" | "series" | null {
-  const mediaType = item?.media_type;
-  if (mediaType === "movie") return "movie";
-  if (mediaType === "tv") return "series";
-  if (filter.includes("/movie") || filter.includes("/discover/movie")) {
-    return "movie";
-  }
-  if (filter.includes("/tv") || filter.includes("/discover/tv")) {
-    return "series";
-  }
-  return null;
-}
+function parseFilterSpec(filter: string): {
+  path: string;
+  params: Record<string, string | number | boolean>;
+  fallbackType: "movie" | "tv" | null;
+} {
+  const f = (filter || "trending:all:week").trim();
 
-function mapPost(filter: string, item: any): Post | null {
-  if (!item?.id) return null;
-  const type = inferType(filter, item);
-  if (!type) return null; // skips people and unknown rows in /trending/all
-  const title = item.title || item.name || "";
-  if (!title) return null;
-  const image = item.poster_path
-    ? `${IMG}/w500${item.poster_path}`
-    : item.backdrop_path
-      ? `${IMG}/w780${item.backdrop_path}`
-      : "";
-  const year = String(item.release_date || item.first_air_date || "").slice(
-    0,
-    4
-  );
+  if (f.startsWith("trending:")) {
+    const parts = f.split(":");
+    const media = parts[1] === "movie" || parts[1] === "tv" ? parts[1] : "all";
+    const window = parts[2] === "day" ? "day" : "week";
+    return {
+      path: `/trending/${media}/${window}`,
+      params: {},
+      fallbackType: media === "all" ? null : media,
+    };
+  }
+
+  if (f.startsWith("movie:")) {
+    const endpoint = f.slice("movie:".length) || "popular";
+    return {
+      path: `/movie/${endpoint}`,
+      params: { include_adult: false },
+      fallbackType: "movie",
+    };
+  }
+
+  if (f.startsWith("tv:")) {
+    const endpoint = f.slice("tv:".length) || "popular";
+    return {
+      path: `/tv/${endpoint}`,
+      params: { include_adult: false },
+      fallbackType: "tv",
+    };
+  }
+
+  if (f.startsWith("discover:")) {
+    const rest = f.slice("discover:".length);
+    const colonIdx = rest.indexOf(":");
+    const media =
+      (colonIdx >= 0 ? rest.slice(0, colonIdx) : rest) === "tv" ? "tv" : "movie";
+    const queryStr = colonIdx >= 0 ? rest.slice(colonIdx + 1) : "";
+    const params: Record<string, string | number | boolean> = {
+      include_adult: false,
+    };
+    if (queryStr) {
+      for (const pair of queryStr.split("&")) {
+        const eqIdx = pair.indexOf("=");
+        if (eqIdx <= 0) continue;
+        const k = pair.slice(0, eqIdx).trim();
+        const v = pair.slice(eqIdx + 1).trim();
+        if (!k || !v) continue;
+        if (k === "lang") {
+          params.with_original_language = v;
+        } else if (k === "genres") {
+          params.with_genres = v;
+        } else {
+          params[k] = v;
+        }
+      }
+    }
+    return {
+      path: `/discover/${media}`,
+      params,
+      fallbackType: media,
+    };
+  }
+
   return {
-    title,
-    link: JSON.stringify({ tmdbId: item.id, type }),
-    image,
-    tag: type === "movie" ? `Movie${year ? ` • ${year}` : ""}` : "Series",
+    path: "/trending/all/week",
+    params: {},
+    fallbackType: null,
   };
 }
 
 export const getPosts = async function ({
   filter,
-  page,
+  page = 1,
+  providerValue = "aethoflix",
   signal,
   providerContext,
 }: {
   filter: string;
-  page: number;
-  providerValue: string;
-  signal: AbortSignal;
+  page?: number;
+  providerValue?: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   try {
-    const path = filter && filter.startsWith("/") ? filter : "/trending/all/week";
-    // Filters may already carry a query string (discover rows); page is
-    // added as a param either way.
-    const data = await tmdbGet(providerContext, path, { page: page || 1 }, signal);
-    const items = Array.isArray(data?.results) ? data.results : [];
-    return items
-      .map((item: any) => mapPost(path, item))
-      .filter((post: Post | null): post is Post => post !== null);
+    const spec = parseFilterSpec(filter);
+    const data = await tmdbGet<TmdbListResponse>(
+      providerContext,
+      spec.path,
+      { ...spec.params, page: page > 0 ? page : 1 },
+      signal
+    );
+    return mapItems(data.results, spec.fallbackType, providerValue);
   } catch (err) {
-    console.error("AethoFlix getPosts error:", err);
-    return [];
+    if (signal && signal.aborted) {
+      return [];
+    }
+    throwProviderError("aethoflix", "getPosts", redactError(err));
   }
 };
 
 export const getSearchPosts = async function ({
   searchQuery,
-  page,
+  page = 1,
+  providerValue = "aethoflix",
   signal,
   providerContext,
 }: {
   searchQuery: string;
-  page: number;
-  providerValue: string;
-  signal: AbortSignal;
+  page?: number;
+  providerValue?: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
+  const query = (searchQuery || "").trim();
+  if (!query) {
+    return [];
+  }
   try {
-    // The site's search page calls /search/multi with include_adult=false.
-    const data = await tmdbGet(
+    const data = await tmdbGet<TmdbListResponse>(
       providerContext,
       "/search/multi",
-      { query: searchQuery, include_adult: "false", page: page || 1 },
+      {
+        query,
+        include_adult: false,
+        page: page > 0 ? page : 1,
+      },
       signal
     );
-    const items = Array.isArray(data?.results) ? data.results : [];
-    return items
-      .map((item: any) => mapPost("/search/multi", item))
-      .filter((post: Post | null): post is Post => post !== null);
+    return mapItems(data.results, null, providerValue);
   } catch (err) {
-    console.error("AethoFlix getSearchPosts error:", err);
-    return [];
+    if (signal && signal.aborted) {
+      return [];
+    }
+    throwProviderError("aethoflix", "getSearchPosts", redactError(err));
   }
 };
