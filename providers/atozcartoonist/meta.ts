@@ -24,7 +24,7 @@ interface ParsedUnit {
 
 function isSupportedSourceUrl(url: string): boolean {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  return /gdflix\.|links\.atozcartoonist\.com\/(?:lulustream|voestream|gdrive)|lulustream\.|luluvid\.|voe\.sx|drive\.google\.com|pixeldrain\./i.test(
+  return /gdflix\.|links\.atozcartoonist\.com\/(?:lulustream|voestream|gdrive|streamwish)|lulustream\.|luluvid\.|voe\.sx|swhoi\.|streamwish\.|drive\.google\.com|pixeldrain\./i.test(
     url
   );
 }
@@ -34,6 +34,9 @@ function inferServerName(url: string, headingText: string, anchorText: string): 
   const lower = url.toLowerCase();
   if (lower.includes("lulustream") || lower.includes("luluvid") || combined.includes("lulu")) {
     return "LuluStream";
+  }
+  if (lower.includes("streamwish") || lower.includes("swhoi") || combined.includes("streamwish")) {
+    return "StreamWish";
   }
   if (lower.includes("voestream") || lower.includes("voe.sx") || combined.includes("voe")) {
     return "VoeStream";

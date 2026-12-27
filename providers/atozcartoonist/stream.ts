@@ -1,11 +1,10 @@
 import { ProviderContext, Stream } from "../types";
 import { throwProviderError } from "../providerErrors";
 import {
+  DEFAULT_UA,
   extractQuality,
   getSetting,
-  getUa,
   qualityScore,
-  redactError,
   REQUEST_TIMEOUT_MS,
 } from "./config";
 
@@ -19,7 +18,7 @@ function detectStreamType(url: string): string {
   const lower = url.toLowerCase();
   if (/\.m3u8(\?|$)/i.test(lower)) return "m3u8";
   if (/\.mpd(\?|$)/i.test(lower)) return "mpd";
-  if (/\.mkv(\?|$)/i.test(lower)) return "mkv";
+  // Vega/ExoPlayer expects "mp4" for progressive containers (including MKV sniffed from headers).
   return "mp4";
 }
 
@@ -60,7 +59,6 @@ async function resolveLuluStream(
   providerContext: ProviderContext,
   rawUrl: string,
   quality: string | undefined,
-  ua: string,
   signal?: AbortSignal
 ): Promise<Stream[]> {
   let embedUrl = rawUrl;
@@ -71,6 +69,9 @@ async function resolveLuluStream(
     embedUrl = rawUrl.replace(/luluvid\.com/i, "lulustream.com");
   }
 
+  // Always use the exact same DEFAULT_UA on both embed fetch and CDN playback headers:
+  // tnmr.org binds the HLS token to User-Agent and returns 403 if ExoPlayer/OkHttp UA differs.
+  const ua = DEFAULT_UA;
   const res = await providerContext.axios.get<string>(embedUrl, {
     headers: {
       "User-Agent": ua,
@@ -86,6 +87,11 @@ async function resolveLuluStream(
   const texts = [html, ...unpackPacker(html)];
   const out: Stream[] = [];
   const seen: Record<string, boolean> = {};
+  const playHeaders = {
+    "User-Agent": ua,
+    // Do NOT send Origin header: tnmr.org rejects requests containing Origin with HTTP 403.
+    Referer: "https://lulustream.com/",
+  };
 
   for (const t of texts) {
     const matches =
@@ -94,15 +100,81 @@ async function resolveLuluStream(
       const m3u8 = raw.replace(/\\\//g, "/");
       if (seen[m3u8]) continue;
       seen[m3u8] = true;
-      // IMPORTANT: tnmr.org (LuluStream CDN) returns HTTP 403 if an Origin header is sent!
+
+      // Verify playlist actually serves #EXTM3U with the exact playback headers
+      try {
+        const probe = await providerContext.axios.get<string>(m3u8, {
+          headers: playHeaders,
+          signal,
+          timeout: 8000,
+        });
+        const body = typeof probe.data === "string" ? probe.data : "";
+        if (!body.trim().startsWith("#EXTM3U")) continue;
+      } catch {
+        continue;
+      }
+
       out.push({
         server: "LuluStream (Multi-Audio HLS)",
         link: m3u8,
         type: "m3u8",
         ...(quality ? { quality } : { quality: "720" }),
+        headers: playHeaders,
+      });
+    }
+    if (out.length > 0) break;
+  }
+  return out;
+}
+
+async function resolveStreamWish(
+  providerContext: ProviderContext,
+  rawUrl: string,
+  quality: string | undefined,
+  signal?: AbortSignal
+): Promise<Stream[]> {
+  let embedUrl = rawUrl;
+  const wrapperId = extractIdParam(rawUrl);
+  if (rawUrl.toLowerCase().includes("links.atozcartoonist.com") && wrapperId) {
+    embedUrl = `https://swhoi.com/e/${wrapperId}`;
+  }
+
+  const ua = DEFAULT_UA;
+  const res = await providerContext.axios.get<string>(embedUrl, {
+    headers: {
+      "User-Agent": ua,
+      Referer: "https://links.atozcartoonist.com/",
+      Accept: "text/html,application/xhtml+xml",
+    },
+    signal,
+    timeout: REQUEST_TIMEOUT_MS,
+  });
+  const html = typeof res.data === "string" ? res.data : "";
+  if (!html || /no longer available|deleted|expired/i.test(html)) return [];
+
+  const texts = [...unpackPacker(html), html];
+  const out: Stream[] = [];
+  const seen: Record<string, boolean> = {};
+  let origin = "https://swhoi.com";
+  try {
+    origin = new URL(embedUrl).origin;
+  } catch {}
+
+  for (const t of texts) {
+    const matches =
+      t.match(/https?:\/\/[^"'\s<>\\]+\.m3u8(?:\?[^"'\s<>\\]*)?/gi) || [];
+    for (const raw of matches) {
+      const m3u8 = raw.replace(/\\\//g, "/");
+      if (seen[m3u8]) continue;
+      seen[m3u8] = true;
+      out.push({
+        server: "StreamWish (HLS)",
+        link: m3u8,
+        type: "m3u8",
+        ...(quality ? { quality } : {}),
         headers: {
           "User-Agent": ua,
-          Referer: "https://lulustream.com/",
+          Referer: `${origin}/`,
         },
       });
     }
@@ -111,11 +183,12 @@ async function resolveLuluStream(
   return out;
 }
 
-function resolveGoogleDrive(
+async function resolveGoogleDrive(
+  providerContext: ProviderContext,
   rawUrl: string,
   quality: string | undefined,
-  ua: string
-): Stream[] {
+  signal?: AbortSignal
+): Promise<Stream[]> {
   let fileId = extractIdParam(rawUrl);
   if (!fileId) {
     const m = /drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/i.exec(rawUrl);
@@ -125,15 +198,34 @@ function resolveGoogleDrive(
   const dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
     fileId
   )}&export=download&confirm=t`;
+  const headers = { "User-Agent": DEFAULT_UA };
+
+  // Quick range check to drop quota/HTML error pages before sending to player
+  try {
+    const probe = await providerContext.axios.get(dlUrl, {
+      headers: { ...headers, Range: "bytes=0-15" },
+      responseType: "arraybuffer",
+      signal,
+      timeout: 8000,
+    });
+    const ct = String(probe.headers?.["content-type"] || "");
+    if (/text\/html/i.test(ct)) return [];
+  } catch (err: any) {
+    const status = err?.response?.status;
+    if (status === 403 || status === 404 || status === 410 || status === 429) {
+      return [];
+    }
+  }
+
   return [
     {
       server: "GoogleDrive (Direct)",
       link: dlUrl,
-      type: "mkv",
+      // Use "mp4" instead of "mkv" so ExoPlayer/Vega uses ProgressiveMediaSource
+      // and sniffs the Matroska/MP4 container bytes automatically.
+      type: "mp4",
       ...(quality ? { quality } : {}),
-      headers: {
-        "User-Agent": ua,
-      },
+      headers,
     },
   ];
 }
@@ -142,9 +234,9 @@ async function resolveGdFlix(
   providerContext: ProviderContext,
   pageUrl: string,
   quality: string | undefined,
-  ua: string,
   signal?: AbortSignal
 ): Promise<Stream[]> {
+  const ua = DEFAULT_UA;
   const res = await providerContext.axios.get<string>(pageUrl, {
     headers: {
       "User-Agent": ua,
@@ -167,7 +259,7 @@ async function resolveGdFlix(
     const label = $(el).text().replace(/\s+/g, " ").trim();
     if (!href || !/^https?:\/\//i.test(href)) return;
 
-    // PixelDrain /u/<id> -> direct /api/file/<id> (verified HTTP 206 video/matroska)
+    // PixelDrain /u/<id> -> direct /api/file/<id>
     const pdMatch = /pixeldrain\.[^/]+\/u\/([A-Za-z0-9]+)/i.exec(href);
     if (pdMatch) {
       const apiUrl = `https://pixeldrain.dev/api/file/${pdMatch[1]}`;
@@ -176,7 +268,7 @@ async function resolveGdFlix(
       out.push({
         server: "GDFlix - PixelDrain",
         link: apiUrl,
-        type: "mkv",
+        type: "mp4",
         ...(resolvedQ ? { quality: resolvedQ } : {}),
         headers: { "User-Agent": ua },
       });
@@ -206,7 +298,6 @@ async function resolveVoeStream(
   providerContext: ProviderContext,
   rawUrl: string,
   quality: string | undefined,
-  ua: string,
   signal?: AbortSignal
 ): Promise<Stream[]> {
   let embedUrl = rawUrl;
@@ -215,6 +306,7 @@ async function resolveVoeStream(
     embedUrl = `https://voe.sx/e/${wrapperId}`;
   }
 
+  const ua = DEFAULT_UA;
   const res = await providerContext.axios.get<string>(embedUrl, {
     headers: {
       "User-Agent": ua,
@@ -226,7 +318,6 @@ async function resolveVoeStream(
   let html = typeof res.data === "string" ? res.data : "";
   if (!html || /ddos-guard|checking your browser/i.test(html)) return [];
 
-  // Follow VOE JS redirect if present
   const redir = /window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i.exec(html);
   if (redir?.[1]) {
     const res2 = await providerContext.axios.get<string>(redir[1], {
@@ -260,6 +351,7 @@ async function resolveVoeStream(
 function serverBucket(server: string): string {
   const l = server.toLowerCase();
   if (l.includes("lulu")) return "lulustream";
+  if (l.includes("streamwish")) return "streamwish";
   if (l.includes("pixeldrain")) return "pixeldrain";
   if (l.includes("googledrive") || l.includes("gdrive")) return "gdrive";
   if (l.includes("voe")) return "voestream";
@@ -278,7 +370,6 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const ua = getUa(providerContext);
   let sources: SourceEntry[] = [];
 
   try {
@@ -318,13 +409,15 @@ export const getStream = async function ({
 
     try {
       if (lower.includes("lulustream") || lower.includes("luluvid")) {
-        pushAll(await resolveLuluStream(providerContext, url, q, ua, signal));
+        pushAll(await resolveLuluStream(providerContext, url, q, signal));
+      } else if (lower.includes("streamwish") || lower.includes("swhoi")) {
+        pushAll(await resolveStreamWish(providerContext, url, q, signal));
       } else if (lower.includes("gdflix")) {
-        pushAll(await resolveGdFlix(providerContext, url, q, ua, signal));
+        pushAll(await resolveGdFlix(providerContext, url, q, signal));
       } else if (lower.includes("gdrive") || lower.includes("drive.google.com")) {
-        pushAll(resolveGoogleDrive(url, q, ua));
+        pushAll(await resolveGoogleDrive(providerContext, url, q, signal));
       } else if (lower.includes("voestream") || lower.includes("voe.sx")) {
-        pushAll(await resolveVoeStream(providerContext, url, q, ua, signal));
+        pushAll(await resolveVoeStream(providerContext, url, q, signal));
       } else if (/pixeldrain\.[^/]+\/u\/([A-Za-z0-9]+)/i.test(url)) {
         const pd = /pixeldrain\.[^/]+\/u\/([A-Za-z0-9]+)/i.exec(url);
         if (pd?.[1]) {
@@ -332,9 +425,9 @@ export const getStream = async function ({
             {
               server: "PixelDrain",
               link: `https://pixeldrain.dev/api/file/${pd[1]}`,
-              type: "mkv",
+              type: "mp4",
               ...(q ? { quality: q } : {}),
-              headers: { "User-Agent": ua },
+              headers: { "User-Agent": DEFAULT_UA },
             },
           ]);
         }
@@ -356,15 +449,18 @@ export const getStream = async function ({
     const b = serverBucket(s.server);
     if (preferredServer !== "auto" && b === preferredServer) return 100;
     if (isDownload) {
+      if (b === "gdrive") return 95;
       if (b === "pixeldrain") return 90;
-      if (b === "gdrive") return 80;
       if (b === "lulustream") return 60;
       return 50;
     }
-    if (b === "lulustream") return 90;
-    if (b === "pixeldrain") return 80;
-    if (b === "gdrive") return 70;
-    if (b === "voestream") return 60;
+    // Prefer verified H.264 LuluStream HLS first, then GoogleDrive (works on all Indian ISPs),
+    // then StreamWish/VoeStream, then PixelDrain (which some Indian ISPs throttle/block).
+    if (b === "lulustream") return 95;
+    if (b === "gdrive") return 90;
+    if (b === "streamwish") return 80;
+    if (b === "voestream") return 75;
+    if (b === "pixeldrain") return 65;
     return 40;
   };
 
