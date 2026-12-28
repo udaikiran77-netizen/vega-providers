@@ -2,8 +2,8 @@ import { ProviderContext, Stream } from "../types";
 import { throwProviderError } from "../providerErrors";
 import {
   absolutizeUrl,
+  decodeBase64,
   DEFAULT_UA,
-  extractCsrfToken,
   getSetting,
   getSiteUrl,
   qualityScore,
@@ -23,6 +23,13 @@ interface DoodsResponse {
   };
 }
 
+const VIDHIDE_MIRRORS = [
+  "https://minochinos.com",
+  "https://callistanise.com",
+  "https://peytonepre.com",
+  "https://smoothpre.com",
+];
+
 function normalizeQualityLabel(bucket: string): string {
   if (bucket === "FHD") return "1080";
   if (bucket === "HQ") return "720";
@@ -40,19 +47,38 @@ async function resolveVidHide(
 ): Promise<Stream[]> {
   const filecode = rawUrl.split("file/").pop()?.split(/[?#&]/)[0]?.trim();
   if (!filecode) return [];
-  const embedUrl = `https://minochinos.com/embed/${filecode}`;
 
-  const res = await providerContext.axios.get<string>(embedUrl, {
-    headers: {
-      "User-Agent": DEFAULT_UA,
-      Referer: `${siteUrl}/`,
-      Accept: "text/html,application/xhtml+xml",
-    },
-    signal,
-    timeout: REQUEST_TIMEOUT_MS,
-  });
-  const html = typeof res.data === "string" ? res.data : "";
-  if (!html || /no longer available|expired|deleted/i.test(html)) return [];
+  let html = "";
+  let usedOrigin = VIDHIDE_MIRRORS[0];
+
+  for (const origin of VIDHIDE_MIRRORS) {
+    try {
+      const res = await providerContext.axios.get<string>(`${origin}/embed/${filecode}`, {
+        headers: {
+          "User-Agent": DEFAULT_UA,
+          Referer: `${siteUrl}/`,
+          Accept: "text/html,application/xhtml+xml",
+        },
+        signal,
+        timeout: 10000,
+      });
+      const body = typeof res.data === "string" ? res.data : "";
+      if (!body) continue;
+      if (/no longer available|expired|deleted/i.test(body)) {
+        // File deleted on upstream storage — no need to try other mirrors
+        return [];
+      }
+      if (body.length > 1000) {
+        html = body;
+        usedOrigin = origin;
+        break;
+      }
+    } catch {
+      // try next mirror
+    }
+  }
+
+  if (!html) return [];
 
   const texts = [...unpackPacker(html), html];
   const out: Stream[] = [];
@@ -67,16 +93,17 @@ async function resolveVidHide(
     } catch {
       continue;
     }
-    const keys = ["hls3", "hls4", "hls2"];
+    // hls4 & hls2 work with or without Referer; hls3 requires Referer (404 without it).
+    const keys = ["hls4", "hls2", "hls3"];
     for (const k of keys) {
       const raw = obj[k];
       if (!raw || typeof raw !== "string") continue;
-      const full = absolutizeUrl(raw, "https://minochinos.com");
+      const full = absolutizeUrl(raw, usedOrigin);
       if (!full || seen[full]) continue;
       seen[full] = true;
       const headers = {
         "User-Agent": DEFAULT_UA,
-        Referer: "https://minochinos.com/",
+        Referer: `${usedOrigin}/`,
       };
       try {
         const probe = await providerContext.axios.get<string>(full, {
@@ -103,15 +130,49 @@ async function resolveVidHide(
   return out;
 }
 
+// Pure-JS decoder for VOE's obfuscated <script type="application/json"> blob.
+function rot13(s: string): string {
+  return s.replace(/[a-zA-Z]/g, (c) => {
+    const base = c <= "Z" ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - base + 13) % 26) + base);
+  });
+}
+
+function decodeVoeBlob(raw: string): string {
+  try {
+    let s = rot13(raw);
+    for (const tok of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
+      s = s.split(tok).join("");
+    }
+    s = decodeBase64(s);
+    let shifted = "";
+    for (let i = 0; i < s.length; i++) {
+      shifted += String.fromCharCode(s.charCodeAt(i) - 3);
+    }
+    const rev = shifted.split("").reverse().join("");
+    const jsonStr = decodeBase64(rev);
+    const parsed = JSON.parse(jsonStr);
+    const src = parsed?.source || parsed?.direct_access_url || "";
+    return typeof src === "string" && /^https?:\/\//i.test(src) ? src : "";
+  } catch {
+    return "";
+  }
+}
+
 async function resolveVoe(
   providerContext: ProviderContext,
   rawUrl: string,
   quality: string,
   signal?: AbortSignal
 ): Promise<Stream[]> {
-  const filecode = rawUrl.split("voe.sx/").pop()?.split(/[?#&]/)[0]?.replace(/^e\//, "").trim();
+  const filecode = rawUrl
+    .split("voe.sx/")
+    .pop()
+    ?.split(/[?#&]/)[0]
+    ?.replace(/^e\//, "")
+    .trim();
   if (!filecode) return [];
-  const embedUrl = `https://voe.sx/e/${filecode}`;
+  let embedUrl = `https://voe.sx/e/${filecode}`;
 
   const res = await providerContext.axios.get<string>(embedUrl, {
     headers: {
@@ -126,8 +187,9 @@ async function resolveVoe(
 
   const redir = /window\.location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i.exec(html);
   if (redir?.[1]) {
-    const res2 = await providerContext.axios.get<string>(redir[1], {
-      headers: { "User-Agent": DEFAULT_UA, Referer: embedUrl },
+    embedUrl = redir[1];
+    const res2 = await providerContext.axios.get<string>(embedUrl, {
+      headers: { "User-Agent": DEFAULT_UA, Referer: "https://voe.sx/" },
       signal,
       timeout: REQUEST_TIMEOUT_MS,
     });
@@ -135,6 +197,32 @@ async function resolveVoe(
       html = res2.data;
     }
   }
+
+  let origin = "https://voe.sx";
+  try {
+    origin = new URL(embedUrl).origin;
+  } catch {}
+
+  // 1. Modern VOE obfuscated JSON script tag
+  const blobMatch = /<script[^>]+type=["']application\/json["'][^>]*>\s*\[\s*"([^"]+)"\s*\]\s*<\/script>/i.exec(
+    html
+  );
+  if (blobMatch?.[1]) {
+    const decoded = decodeVoeBlob(blobMatch[1]);
+    if (decoded) {
+      return [
+        {
+          server: "VoeStream (HLS)",
+          link: decoded,
+          type: /\.m3u8/i.test(decoded) ? "m3u8" : "mp4",
+          ...(quality ? { quality } : {}),
+          headers: { "User-Agent": DEFAULT_UA, Referer: `${origin}/` },
+        },
+      ];
+    }
+  }
+
+  // 2. Fallback: plain m3u8/mp4 URL in HTML
   const m3 = /https?:\/\/[^"'\s<>\\]+\.m3u8(?:\?[^"'\s<>\\]*)?/i.exec(html);
   if (m3?.[0]) {
     return [
@@ -143,7 +231,7 @@ async function resolveVoe(
         link: m3[0].replace(/\\\//g, "/"),
         type: "m3u8",
         ...(quality ? { quality } : {}),
-        headers: { "User-Agent": DEFAULT_UA, Referer: embedUrl },
+        headers: { "User-Agent": DEFAULT_UA, Referer: `${origin}/` },
       },
     ];
   }
@@ -182,26 +270,24 @@ export const getStream = async function ({
     if (/^https?:\/\//i.test(link)) pageUrl = link;
   }
 
-  let csrfCookie = "";
-  let csrfHeader = "";
-  try {
-    const pageRes = await providerContext.axios.get<string>(pageUrl, {
-      headers: {
-        "User-Agent": DEFAULT_UA,
-        Accept: "text/html,application/xhtml+xml",
-        Referer: `${siteUrl}/`,
-      },
-      signal,
-      timeout: REQUEST_TIMEOUT_MS,
-    });
-    const html = typeof pageRes.data === "string" ? pageRes.data : "";
-    const tok = extractCsrfToken(pageRes.headers as Record<string, any>, html);
-    csrfCookie = tok.csrfCookie;
-    csrfHeader = tok.csrfHeader;
-    if (!mname) mname = /var\s+movieName\s*=\s*['"]([^'"]+)['"]/.exec(html)?.[1] || "";
-    if (!mid) mid = /var\s+movieId\s*=\s*['"]?(\d+)['"]?/.exec(html)?.[1] || "";
-  } catch (err) {
-    throwProviderError("TheNextPlanet", "stream", redactError(err));
+  // Only fetch detail page if mname/mid are missing (/get-doods requires NO CSRF cookie)
+  if ((!mname || !mid) && pageUrl) {
+    try {
+      const pageRes = await providerContext.axios.get<string>(pageUrl, {
+        headers: {
+          "User-Agent": DEFAULT_UA,
+          Accept: "text/html,application/xhtml+xml",
+          Referer: `${siteUrl}/`,
+        },
+        signal,
+        timeout: REQUEST_TIMEOUT_MS,
+      });
+      const html = typeof pageRes.data === "string" ? pageRes.data : "";
+      if (!mname) mname = /var\s+movieName\s*=\s*['"]([^'"]+)['"]/.exec(html)?.[1] || "";
+      if (!mid) mid = /var\s+movieId\s*=\s*['"]?(\d+)['"]?/.exec(html)?.[1] || "";
+    } catch (err) {
+      throwProviderError("TheNextPlanet", "stream", redactError(err));
+    }
   }
 
   if (!mname || !mid) {
@@ -220,8 +306,6 @@ export const getStream = async function ({
           Accept: "application/json",
           Referer: pageUrl,
           Origin: siteUrl,
-          ...(csrfHeader ? { "X-CSRFToken": csrfHeader } : {}),
-          ...(csrfCookie ? { Cookie: csrfCookie } : {}),
         },
         signal,
         timeout: REQUEST_TIMEOUT_MS,
@@ -302,7 +386,7 @@ export const getStream = async function ({
     throwProviderError(
       "TheNextPlanet",
       "stream",
-      "Could not resolve a live stream (upstream files may be expired or removed)."
+      "Upstream VidHide file expired/deleted and VoeStream is blocked on this network."
     );
   }
 

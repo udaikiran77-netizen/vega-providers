@@ -1,12 +1,12 @@
 export const catalog = [
-  { title: "Trending", filter: "/trending" },
   { title: "Bollywood", filter: "/Bollywood/" },
   { title: "Hollywood", filter: "/Hollywood/" },
   { title: "South Movies", filter: "/south-movies/" },
-  { title: "Webseries", filter: "/Webseries/" },
   { title: "Tamil", filter: "/language/Tamil/" },
   { title: "Telugu", filter: "/language/Telugu/" },
   { title: "Punjabi", filter: "/language/PUNJABI/" },
+  { title: "Trending", filter: "/trending" },
+  { title: "Webseries", filter: "/Webseries/" },
 ];
 
 export const genres = [

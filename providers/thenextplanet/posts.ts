@@ -1,9 +1,9 @@
 import { Post, ProviderContext } from "../types";
 import { throwProviderError } from "../providerErrors";
 import {
+  absolutizeUrl,
   DEFAULT_UA,
   extractCards,
-  extractCsrfToken,
   getSiteUrl,
   redactError,
   REQUEST_TIMEOUT_MS,
@@ -11,7 +11,7 @@ import {
 
 function buildPageUrl(siteUrl: string, filter: string, page: number): string {
   const safePage = Math.max(1, Math.floor(page || 1));
-  const raw = (filter || "/trending").trim();
+  const raw = (filter || "/Bollywood/").trim();
 
   if (safePage <= 1) {
     return `${siteUrl}${raw.startsWith("/") ? "" : "/"}${raw}`;
@@ -30,7 +30,6 @@ function buildPageUrl(siteUrl: string, filter: string, page: number): string {
     return `${siteUrl}/trending/?sort=&cpage=${safePage}`;
   }
   if (/^\/south-movies\/?$/i.test(raw)) {
-    // South Movies page has no cpage endpoint
     return "";
   }
 
@@ -89,35 +88,71 @@ export const getSearchPosts = async function ({
   if (!q || page > 1) return [];
 
   const siteUrl = await getSiteUrl(providerContext);
-  try {
-    const homeRes = await providerContext.axios.get<string>(`${siteUrl}/`, {
-      headers: {
-        "User-Agent": DEFAULT_UA,
-        Accept: "text/html,application/xhtml+xml",
-      },
-      signal,
-      timeout: REQUEST_TIMEOUT_MS,
-    });
-    const homeHtml = typeof homeRes.data === "string" ? homeRes.data : "";
-    const { csrfCookie, csrfForm } = extractCsrfToken(
-      homeRes.headers as Record<string, any>,
-      homeHtml
-    );
 
-    const body = `csrfmiddlewaretoken=${encodeURIComponent(
-      csrfForm
-    )}&name=${encodeURIComponent(q)}`;
-    const res = await providerContext.axios.post<string>(
-      `${siteUrl}/searchmovie`,
-      body,
+  // Primary: fast JSON /qsearch/ API (no CSRF or set-cookie needed — works cleanly in React Native)
+  try {
+    const res = await providerContext.axios.post<any>(
+      `${siteUrl}/qsearch/`,
+      { name: q },
       {
         headers: {
           "User-Agent": DEFAULT_UA,
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "text/html,application/xhtml+xml",
+          "Content-Type": "application/json",
+          Accept: "application/json",
           Referer: `${siteUrl}/`,
           Origin: siteUrl,
-          ...(csrfCookie ? { Cookie: csrfCookie } : {}),
+        },
+        signal,
+        timeout: REQUEST_TIMEOUT_MS,
+      }
+    );
+    const items = Array.isArray(res.data?.results) ? res.data.results : [];
+    if (items.length > 0) {
+      const out: Post[] = [];
+      const seen: Record<string, boolean> = {};
+      for (const item of items) {
+        const id = item?.id;
+        const name = String(item?.NAME || "").trim();
+        if (!id || !name) continue;
+        const slug = name
+          .toLowerCase()
+          .replace(/\s+/g, "-")
+          .replace(/[^a-z0-9:-]/g, "");
+        const link = `${siteUrl}/movie/${id}/${slug}/`;
+        if (seen[link]) continue;
+        seen[link] = true;
+        const imgPath = item?.tophu
+          ? String(item.tophu)
+          : item?.IMAGE
+            ? `/Media/${String(item.IMAGE).replace(/^\/+/, "")}`
+            : "";
+        const image = imgPath ? absolutizeUrl(imgPath, siteUrl) : "";
+        const printStr = String(item?.PRINT || "");
+        const yr = /\b(19|20)\d{2}\b/.exec(printStr);
+        const lang = String(item?.LANGUAGE || "").trim();
+        out.push({
+          title: yr ? `${name} ${yr[0]}` : name,
+          link,
+          image,
+          ...(lang ? { tag: /dual/i.test(lang) ? "Dual Audio" : lang.slice(0, 20) } : {}),
+          ...(yr ? { cornerTag: yr[0] } : {}),
+        });
+      }
+      if (out.length > 0) return out;
+    }
+  } catch {
+    // Fall through to HTML /searchmovie GET endpoint
+  }
+
+  // Fallback: cookie-free GET /searchmovie?name=...
+  try {
+    const res = await providerContext.axios.get<string>(
+      `${siteUrl}/searchmovie?name=${encodeURIComponent(q)}`,
+      {
+        headers: {
+          "User-Agent": DEFAULT_UA,
+          Accept: "text/html,application/xhtml+xml",
+          Referer: `${siteUrl}/`,
         },
         signal,
         timeout: REQUEST_TIMEOUT_MS,

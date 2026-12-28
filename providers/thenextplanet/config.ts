@@ -131,6 +131,26 @@ export function qualityScore(q?: string): number {
   return Number.isNaN(n) ? 0 : n;
 }
 
+// Pure-JS Base64 decoder (zero Buffer / atob dependency — Hermes-safe).
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+export function decodeBase64(input: string): string {
+  const clean = (input || "").replace(/[\s=]+$/g, "").replace(/\s+/g, "");
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (let i = 0; i < clean.length; i++) {
+    const idx = B64_CHARS.indexOf(clean.charAt(i));
+    if (idx < 0) continue;
+    value = (value << 6) | idx;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out += String.fromCharCode((value >>> bits) & 0xff);
+    }
+  }
+  return out;
+}
+
 // Pure-string Dean Edwards p,a,c,k,e,d unpacker (zero eval — Hermes-safe).
 export function unpackPacker(source: string): string[] {
   const out: string[] = [];
